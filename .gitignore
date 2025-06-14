@@ -1,0 +1,45 @@
+.vscode/
+# Ignore the build directory
+
+# Ignore the target directory
+target/
+
+# Ignore the Cargo lock file
+Cargo.lock
+
+node_modules/
+package-lock.json
+# Ignore the build artifacts
+dist/
+# Ignore the coverage directory
+coverage/
+# Ignore the log files
+*.log
+# Ignore the environment variables file
+.env
+# Ignore the database file
+*.db
+# Ignore the IDE specific files
+.idea/
+# Ignore the Rust specific files
+*.rs.bk
+# Ignore the Python specific files
+*.pyc
+# Ignore the Python virtual environment
+venv/
+# Ignore the Python cache directories
+__pycache__/
+# Ignore the Python egg files
+*.egg
+# Ignore the Python wheel files
+*.whl
+# Ignore the Python distribution files
+*.tar.gz
+# Ignore the Python distribution directories
+*.egg-info/
+# Ignore the Python bytecode files
+*.pyo
+# Ignore the Python test files
+*.test.py
+# Ignore the Python documentation files
+docs/
