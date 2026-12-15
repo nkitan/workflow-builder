@@ -83,21 +83,21 @@ workflow-builder/
 
    **Services Only**
    ```bash
-   ./start-services.sh
+   ./scripts/start-services.sh
    ```
 
    This script will only start the backend services without the frontend, which is useful for development.
 
    **Frontend Only**
    ```bash
-   ./start-frontend.sh
+   ./scripts/start-frontend.sh
    ```
 
    This script will only start the React frontend application, which is useful if you already have the services running.
 
    **Stop All Services**
    ```bash
-   ./stop-services.sh
+   ./scripts/stop-services.sh
    ```
 
    This script will stop all Docker services when you're done working with the application.
