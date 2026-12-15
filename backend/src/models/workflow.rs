@@ -16,7 +16,7 @@ pub struct Workflow {
 }
 
 // Workflow definition stored in MongoDB
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowDefinition {
     pub workflow_id: String,
     pub nodes: Vec<Node>,
@@ -66,7 +66,7 @@ pub struct Edge {
 }
 
 // Workflow execution state stored in MongoDB
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowExecution {
     pub id: String,
     pub workflow_id: String,
@@ -79,7 +79,7 @@ pub struct WorkflowExecution {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExecutionStatus {
     #[serde(rename = "pending")]
     Pending,
@@ -93,7 +93,7 @@ pub enum ExecutionStatus {
     Cancelled,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeExecutionState {
     pub status: ExecutionStatus,
     pub started_at: Option<DateTime<Utc>>,

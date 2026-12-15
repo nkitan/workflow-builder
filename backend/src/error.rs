@@ -88,6 +88,18 @@ impl From<jsonwebtoken::errors::Error> for AppError {
     }
 }
 
+impl From<mongodb::bson::ser::Error> for AppError {
+    fn from(err: mongodb::bson::ser::Error) -> Self {
+        AppError::Internal(err.to_string())
+    }
+}
+
+impl From<mongodb::bson::de::Error> for AppError {
+    fn from(err: mongodb::bson::de::Error) -> Self {
+        AppError::Internal(err.to_string())
+    }
+}
+
 impl From<std::io::Error> for AppError {
     fn from(err: std::io::Error) -> Self {
         AppError::Internal(err.to_string())

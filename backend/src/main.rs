@@ -4,7 +4,6 @@ mod config;
 mod db;
 mod error;
 mod models;
-mod services;
 mod workflow;
 
 use actix_cors::Cors;

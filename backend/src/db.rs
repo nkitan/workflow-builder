@@ -11,10 +11,15 @@ pub async fn init_postgres(database_url: &str) -> Result<PgPool> {
         .connect(database_url)
         .await?;
     
-    // Run migrations
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await?;
+    // Migrations: there is no ./migrations directory in this repo yet, and
+    // sqlx::migrate! resolves that path at compile time, so calling it here
+    // made the crate fail to build. Skip (with a warning) until migrations
+    // are added; re-enable with sqlx::migrate!("./migrations").run(&pool).await?
+    if std::path::Path::new("./migrations").exists() {
+        log::warn!("migrations directory exists but embedded migrations are not wired up yet; skipping");
+    } else {
+        log::warn!("no ./migrations directory found; skipping database migrations");
+    }
     
     Ok(pool)
 }

@@ -1,4 +1,4 @@
-use actix_web::{web, HttpRequest, HttpResponse};
+use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -13,12 +13,12 @@ pub async fn register(
     user_data: web::Json<CreateUserRequest>,
 ) -> Result<HttpResponse, AppError> {
     // Check if user already exists
-    let existing_user = sqlx::query!(
-        "SELECT id FROM users WHERE email = $1",
-        user_data.email
-    )
-    .fetch_optional(pool.get_ref())
-    .await?;
+    // Runtime query instead of the compile-time sqlx macro: the macro needs
+    // a live DATABASE_URL (or an offline .sqlx cache, which this repo lacks).
+    let existing_user = sqlx::query("SELECT id FROM users WHERE email = $1")
+        .bind(&user_data.email)
+        .fetch_optional(pool.get_ref())
+        .await?;
 
     if existing_user.is_some() {
         return Err(AppError::BadRequest("User with this email already exists".to_string()));
@@ -28,18 +28,17 @@ pub async fn register(
     let password_hash = hash_password(&user_data.password)?;
 
     // Create new user
-    let user = sqlx::query_as!(
-        User,
+    let user = sqlx::query_as::<_, User>(
         r#"
         INSERT INTO users (email, password_hash, first_name, last_name, is_active, is_admin)
         VALUES ($1, $2, $3, $4, true, false)
         RETURNING id, email, password_hash, first_name, last_name, is_active, is_admin, created_at, updated_at
         "#,
-        user_data.email,
-        password_hash,
-        user_data.first_name,
-        user_data.last_name
     )
+    .bind(&user_data.email)
+    .bind(&password_hash)
+    .bind(&user_data.first_name)
+    .bind(&user_data.last_name)
     .fetch_one(pool.get_ref())
     .await?;
 
@@ -62,13 +61,10 @@ pub async fn login(
     login_data: web::Json<LoginRequest>,
 ) -> Result<HttpResponse, AppError> {
     // Find user by email
-    let user = sqlx::query_as!(
-        User,
-        "SELECT * FROM users WHERE email = $1",
-        login_data.email
-    )
-    .fetch_optional(pool.get_ref())
-    .await?
+    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = $1")
+        .bind(&login_data.email)
+        .fetch_optional(pool.get_ref())
+        .await?
     .ok_or_else(|| AppError::Auth("Invalid email or password".to_string()))?;
 
     // Verify password
@@ -103,16 +99,14 @@ pub async fn me(
     let user_id = req
         .extensions()
         .get::<Uuid>()
+        .cloned()
         .ok_or_else(|| AppError::Auth("User not authenticated".to_string()))?;
 
     // Get user data
-    let user = sqlx::query_as!(
-        User,
-        "SELECT * FROM users WHERE id = $1",
-        user_id
-    )
-    .fetch_optional(pool.get_ref())
-    .await?
+    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool.get_ref())
+        .await?
     .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
     // Return user data

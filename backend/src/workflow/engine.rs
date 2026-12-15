@@ -67,7 +67,7 @@ impl WorkflowEngine {
         let engine_clone = self.clone();
         let definition_clone = definition.clone();
         tokio::spawn(async move {
-            if let Err(e) = engine_clone.run_workflow(execution_mutex, &definition_clone).await {
+            if let Err(e) = engine_clone.run_workflow(execution_mutex, definition_clone).await {
                 log::error!("Workflow execution error: {}", e);
             }
         });
@@ -78,14 +78,14 @@ impl WorkflowEngine {
     async fn run_workflow(
         &self,
         execution: Arc<Mutex<WorkflowExecution>>,
-        definition: &WorkflowDefinition,
+        definition: WorkflowDefinition,
     ) -> Result<(), AppError> {
         // Find start nodes (nodes with no incoming edges)
         let start_nodes = self.find_start_nodes(&definition.nodes, &definition.edges);
         
         // Execute start nodes
         for node in start_nodes {
-            self.execute_node(execution.clone(), node, definition, None).await?;
+            self.execute_node(execution.clone(), node, &definition, None).await?;
         }
         
         // Update execution status to completed
@@ -202,7 +202,9 @@ impl WorkflowEngine {
                         .find(|n| n.id == edge.target)
                         .ok_or_else(|| AppError::Internal(format!("Target node not found: {}", edge.target)))?;
                     
-                    self.execute_node(execution.clone(), target_node, definition, Some(output.clone())).await?;
+                    // Boxed: execute_node recurses over the graph, which
+                    // rustc cannot compile as an unboxed async recursion.
+                    Box::pin(self.execute_node(execution.clone(), target_node, definition, Some(output.clone()))).await?;
                 }
             }
             Err(e) => {
@@ -258,18 +260,18 @@ impl WorkflowEngine {
             .database("workflow_builder")
             .collection("workflow_executions");
         
-        let cursor = executions_coll
+        let mut cursor = executions_coll
             .find(mongodb::bson::doc! { "workflow_id": workflow_id }, None)
             .await?;
-        
-        let executions: Vec<WorkflowExecution> = cursor
-            .map(|doc| {
-                doc.map_err(|e| e.into())
-                    .and_then(|doc| mongodb::bson::from_document(doc).map_err(|e| e.into()))
-            })
-            .collect::<Result<Vec<WorkflowExecution>, AppError>>()
-            .await?;
-        
+
+        // mongodb::Cursor is a stream, not an iterator: drive it with
+        // try_next (futures::TryStreamExt) instead of Iterator::map.
+        use futures::TryStreamExt;
+        let mut executions = Vec::new();
+        while let Some(doc) = cursor.try_next().await? {
+            executions.push(mongodb::bson::from_document(doc)?);
+        }
+
         Ok(executions)
     }
 }

@@ -87,7 +87,7 @@ pub fn extract_token_from_request(req: &ServiceRequest) -> Result<String, AppErr
     Ok(auth_str[7..].to_string())
 }
 
-pub async fn validate_request(req: ServiceRequest, config: &AppConfig) -> Result<ServiceRequest, Error> {
+pub fn validate_request(req: ServiceRequest, config: &AppConfig) -> Result<ServiceRequest, Error> {
     let token = extract_token_from_request(&req)?;
     let claims = validate_jwt(&token, config)?;
     

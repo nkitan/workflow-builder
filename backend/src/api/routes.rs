@@ -54,12 +54,13 @@ pub fn configure(
                 // Integration routes
                 .service(
                     web::scope("/integrations")
+                        // Registered before "/{id}" so it is not shadowed by it.
+                        .route("/elements", web::get().to(integrations::get_integration_elements))
                         .route("", web::get().to(integrations::get_integrations))
                         .route("", web::post().to(integrations::create_integration))
                         .route("/{id}", web::get().to(integrations::get_integration))
                         .route("/{id}", web::put().to(integrations::update_integration))
                         .route("/{id}", web::delete().to(integrations::delete_integration))
-                        .route("/elements", web::get().to(integrations::get_integration_elements))
                 )
                 // Subscription routes
                 .service(
@@ -69,5 +70,5 @@ pub fn configure(
                         .route("", web::put().to(subscriptions::update_subscription))
                         .route("/plans", web::get().to(subscriptions::get_plans))
                 )
-        )
+        );
 }
