@@ -64,7 +64,7 @@ workflow-builder/
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/yourusername/workflow-builder.git
+   git clone https://github.com/nkitan/workflow-builder.git
    cd workflow-builder
    ```
 
@@ -124,15 +124,32 @@ npm start
 
 ```bash
 cd backend
-cargo build
+cp .env.example .env  # or export DATABASE_URL / JWT_SECRET / REDIS_URL / MONGODB_URI
+sqlx database create && sqlx migrate run --source migrations
+cargo test
 cargo run
+```
+
+Configuration is read from environment variables (see `backend/src/config.rs`):
+`POSTGRES_URL`, `MONGODB_URL`, `REDIS_URL`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and
+`JWT_SECRET` (32+ characters) are required; `SERVER_HOST`, `SERVER_PORT`,
+`FRONTEND_URL`, `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, and `TOKEN_EXPIRATION`
+have sensible defaults. The PostgreSQL schema lives in `backend/migrations/`;
+workflow definitions, executions, integration credentials, and metadata are
+stored in MongoDB. Never commit real credentials or `.env` files.
+
+#### Tests
+
+```bash
+cd backend && cargo test        # unit tests for auth, validation, graph, and executor logic
+cd frontend && npm test         # React test runner
 ```
 
 ## License
 
 MIT License
 
-Copyright (c) 2023 Your Name
+Copyright (c) 2023 nkitan
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

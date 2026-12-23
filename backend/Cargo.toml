@@ -20,9 +20,6 @@ sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "macro
 mongodb = "2.6.0"
 redis = { version = "0.23.0", features = ["tokio-comp"] }
 
-# S3 storage
-aws-sdk-s3 = "0.28.0"
-aws-config = "0.55.3"
 
 # Serialization/Deserialization
 serde = { version = "1.0.163", features = ["derive"] }
@@ -42,7 +39,6 @@ thiserror = "1.0.40"
 chrono = { version = "0.4.24", features = ["serde"] }
 uuid = { version = "1.3.3", features = ["v4", "serde"] }
 dotenv = "0.15.0"
-config = "0.13.3"
 
 # Workflow engine
 async-trait = "0.1.68"

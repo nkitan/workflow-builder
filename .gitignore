@@ -43,3 +43,5 @@ __pycache__/
 *.test.py
 # Ignore the Python documentation files
 docs/
+# Frontend build output
+frontend/build/
