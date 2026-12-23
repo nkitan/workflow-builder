@@ -1,6 +1,5 @@
 use actix_web::{HttpResponse, ResponseError};
 use serde::Serialize;
-use std::fmt;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -13,6 +12,9 @@ pub enum AppError {
     
     #[error("Not found: {0}")]
     NotFound(String),
+
+    #[error("Conflict: {0}")]
+    Conflict(String),
     
     #[error("Bad request: {0}")]
     BadRequest(String),
@@ -54,6 +56,7 @@ impl ResponseError for AppError {
             AppError::Auth(_) => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
+            AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,

@@ -1,8 +1,8 @@
-use async_trait::async_trait;
 use chrono::Utc;
-use mongodb::Client as MongoClient;
+use mongodb::options::ReplaceOptions;
+use mongodb::{bson, Client as MongoClient};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -10,9 +10,11 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::models::workflow::{
     Edge, ExecutionStatus, Node, NodeExecutionState, WorkflowDefinition, WorkflowExecution,
-};
+}; // Node/Edge used by definition methods
 use crate::workflow::elements::ElementRegistry;
-use crate::workflow::executor::NodeExecutor;
+use crate::workflow::graph;
+
+const DATABASE_NAME: &str = "workflow_builder";
 
 pub struct WorkflowEngine {
     mongo_client: MongoClient,
@@ -29,15 +31,87 @@ impl WorkflowEngine {
         }
     }
 
+    fn executions_collection(&self) -> mongodb::Collection<bson::Document> {
+        self.mongo_client
+            .database(DATABASE_NAME)
+            .collection("workflow_executions")
+    }
+
+    fn definitions_collection(&self) -> mongodb::Collection<bson::Document> {
+        self.mongo_client
+            .database(DATABASE_NAME)
+            .collection("workflow_definitions")
+    }
+
+    pub async fn get_definition(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowDefinition>, AppError> {
+        let document = self
+            .definitions_collection()
+            .find_one(bson::doc! { "workflowId": workflow_id }, None)
+            .await?;
+        match document {
+            Some(document) => Ok(Some(bson::from_document(document)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn save_definition(
+        &self,
+        workflow_id: &str,
+        nodes: Vec<Node>,
+        edges: Vec<Edge>,
+    ) -> Result<WorkflowDefinition, AppError> {
+        let version = match self.get_definition(workflow_id).await? {
+            Some(existing) => existing.version.checked_add(1).ok_or_else(|| {
+                AppError::Internal("Workflow definition version overflow".to_string())
+            })?,
+            None => 1,
+        };
+        let definition = WorkflowDefinition {
+            workflow_id: workflow_id.to_string(),
+            nodes,
+            edges,
+            version,
+            created_at: Utc::now(),
+        };
+        graph::validate_definition(&definition)?;
+
+        let options = ReplaceOptions::builder().upsert(true).build();
+        self.definitions_collection()
+            .replace_one(
+                bson::doc! { "workflowId": workflow_id },
+                bson::to_document(&definition)?,
+                options,
+            )
+            .await?;
+        Ok(definition)
+    }
+
+    pub async fn delete_workflow_data(&self, workflow_id: &str) -> Result<(), AppError> {
+        self.definitions_collection()
+            .delete_one(bson::doc! { "workflowId": workflow_id }, None)
+            .await?;
+        self.executions_collection()
+            .delete_many(bson::doc! { "workflowId": workflow_id }, None)
+            .await?;
+        Ok(())
+    }
+
     pub async fn execute_workflow(
         &self,
         workflow_id: &str,
         definition: &WorkflowDefinition,
         input_data: Option<Value>,
     ) -> Result<String, AppError> {
-        // Create a new execution record
+        graph::validate_definition(definition)?;
+        // Fail fast for unknown element types before creating an execution.
+        for node in &definition.nodes {
+            self.element_registry.get_executor(&node.node_type)?;
+        }
+
         let execution_id = Uuid::new_v4().to_string();
-        
         let execution = WorkflowExecution {
             id: execution_id.clone(),
             workflow_id: workflow_id.to_string(),
@@ -45,234 +119,281 @@ impl WorkflowEngine {
             started_at: Utc::now(),
             completed_at: None,
             node_states: HashMap::new(),
-            input_data: input_data.clone(),
+            input_data,
             output_data: None,
             error: None,
         };
-        
-        // Store execution in MongoDB
-        let executions_coll = self.mongo_client
-            .database("workflow_builder")
-            .collection("workflow_executions");
-        
-        executions_coll
-            .insert_one(mongodb::bson::to_document(&execution)?, None)
+
+        self.executions_collection()
+            .insert_one(bson::to_document(&execution)?, None)
             .await?;
-        
-        // Add to active executions
+
         let execution_mutex = Arc::new(Mutex::new(execution));
-        self.active_executions.lock().await.insert(execution_id.clone(), execution_mutex.clone());
-        
-        // Start execution in background
+        self.active_executions
+            .lock()
+            .await
+            .insert(execution_id.clone(), execution_mutex.clone());
+
         let engine_clone = self.clone();
         let definition_clone = definition.clone();
+        let execution_id_for_log = execution_id.clone();
         tokio::spawn(async move {
-            if let Err(e) = engine_clone.run_workflow(execution_mutex, definition_clone).await {
-                log::error!("Workflow execution error: {}", e);
+            if let Err(err) = engine_clone
+                .run_workflow(execution_mutex, definition_clone)
+                .await
+            {
+                log::error!("Workflow execution {execution_id_for_log} failed: {err}");
             }
         });
-        
+
         Ok(execution_id)
     }
-    
+
     async fn run_workflow(
         &self,
         execution: Arc<Mutex<WorkflowExecution>>,
         definition: WorkflowDefinition,
     ) -> Result<(), AppError> {
-        // Find start nodes (nodes with no incoming edges)
-        let start_nodes = self.find_start_nodes(&definition.nodes, &definition.edges);
-        
-        // Execute start nodes
-        for node in start_nodes {
-            self.execute_node(execution.clone(), node, &definition, None).await?;
-        }
-        
-        // Update execution status to completed
-        let mut execution_guard = execution.lock().await;
-        execution_guard.status = ExecutionStatus::Completed;
-        execution_guard.completed_at = Some(Utc::now());
-        
-        // Update in MongoDB
-        let executions_coll = self.mongo_client
-            .database("workflow_builder")
-            .collection("workflow_executions");
-        
-        executions_coll
-            .replace_one(
-                mongodb::bson::doc! { "id": execution_guard.id.clone() },
-                mongodb::bson::to_document(&*execution_guard)?,
-                None,
-            )
-            .await?;
-        
-        // Remove from active executions
-        self.active_executions.lock().await.remove(&execution_guard.id);
-        
-        Ok(())
-    }
-    
-    fn find_start_nodes<'a>(&self, nodes: &'a [Node], edges: &[Edge]) -> Vec<&'a Node> {
-        nodes
-            .iter()
-            .filter(|node| {
-                !edges.iter().any(|edge| edge.target == node.id)
-            })
-            .collect()
-    }
-    
-    async fn execute_node(
-        &self,
-        execution: Arc<Mutex<WorkflowExecution>>,
-        node: &Node,
-        definition: &WorkflowDefinition,
-        input_data: Option<Value>,
-    ) -> Result<(), AppError> {
-        // Get node executor from registry
-        let executor = self.element_registry.get_executor(&node.node_type)?;
-        
-        // Update node state to running
-        {
-            let mut execution_guard = execution.lock().await;
-            execution_guard.node_states.insert(
-                node.id.clone(),
-                NodeExecutionState {
-                    status: ExecutionStatus::Running,
-                    started_at: Some(Utc::now()),
-                    completed_at: None,
-                    input_data: input_data.clone(),
-                    output_data: None,
-                    error: None,
-                },
-            );
-            
-            // Update in MongoDB
-            let executions_coll = self.mongo_client
-                .database("workflow_builder")
-                .collection("workflow_executions");
-            
-            executions_coll
-                .replace_one(
-                    mongodb::bson::doc! { "id": execution_guard.id.clone() },
-                    mongodb::bson::to_document(&*execution_guard)?,
-                    None,
-                )
-                .await?;
-        }
-        
-        // Execute node
-        let result = executor.execute(node, input_data).await;
-        
-        // Update node state based on result
-        let mut execution_guard = execution.lock().await;
-        let node_state = execution_guard.node_states.get_mut(&node.id).unwrap();
-        
-        match result {
-            Ok(output) => {
-                node_state.status = ExecutionStatus::Completed;
-                node_state.completed_at = Some(Utc::now());
-                node_state.output_data = Some(output.clone());
-                
-                // Find outgoing edges
-                let outgoing_edges: Vec<&Edge> = definition.edges
-                    .iter()
-                    .filter(|edge| edge.source == node.id)
-                    .collect();
-                
-                // Update in MongoDB
-                let executions_coll = self.mongo_client
-                    .database("workflow_builder")
-                    .collection("workflow_executions");
-                
-                executions_coll
-                    .replace_one(
-                        mongodb::bson::doc! { "id": execution_guard.id.clone() },
-                        mongodb::bson::to_document(&*execution_guard)?,
-                        None,
-                    )
-                    .await?;
-                
-                // Release lock before executing next nodes
-                drop(execution_guard);
-                
-                // Execute next nodes
-                for edge in outgoing_edges {
-                    let target_node = definition.nodes
-                        .iter()
-                        .find(|n| n.id == edge.target)
-                        .ok_or_else(|| AppError::Internal(format!("Target node not found: {}", edge.target)))?;
-                    
-                    // Boxed: execute_node recurses over the graph, which
-                    // rustc cannot compile as an unboxed async recursion.
-                    Box::pin(self.execute_node(execution.clone(), target_node, definition, Some(output.clone()))).await?;
+        let result = self.execute_graph(&execution, &definition).await;
+
+        let snapshot = {
+            let mut guard = execution.lock().await;
+            guard.completed_at = Some(Utc::now());
+            match &result {
+                Ok(output) => {
+                    guard.status = ExecutionStatus::Completed;
+                    guard.output_data = Some(output.clone());
+                }
+                Err(err) => {
+                    guard.status = ExecutionStatus::Failed;
+                    if guard.error.is_none() {
+                        guard.error = Some(err.to_string());
+                    }
                 }
             }
-            Err(e) => {
-                node_state.status = ExecutionStatus::Failed;
-                node_state.completed_at = Some(Utc::now());
-                node_state.error = Some(e.to_string());
-                
-                // Update execution status to failed
-                execution_guard.status = ExecutionStatus::Failed;
-                execution_guard.error = Some(format!("Node '{}' failed: {}", node.id, e));
-                
-                // Update in MongoDB
-                let executions_coll = self.mongo_client
-                    .database("workflow_builder")
-                    .collection("workflow_executions");
-                
-                executions_coll
-                    .replace_one(
-                        mongodb::bson::doc! { "id": execution_guard.id.clone() },
-                        mongodb::bson::to_document(&*execution_guard)?,
-                        None,
-                    )
-                    .await?;
-            }
-        }
-        
+            guard.clone()
+        };
+
+        let persist_result = self.persist_execution(&snapshot).await;
+        self.active_executions.lock().await.remove(&snapshot.id);
+
+        result?;
+        persist_result?;
         Ok(())
     }
-    
-    pub async fn get_execution(&self, execution_id: &str) -> Result<WorkflowExecution, AppError> {
-        // Check active executions first
-        if let Some(execution) = self.active_executions.lock().await.get(execution_id) {
-            return Ok(execution.lock().await.clone());
-        }
-        
-        // Otherwise, fetch from MongoDB
-        let executions_coll = self.mongo_client
-            .database("workflow_builder")
-            .collection("workflow_executions");
-        
-        let execution = executions_coll
-            .find_one(mongodb::bson::doc! { "id": execution_id }, None)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Execution not found: {}", execution_id)))?;
-        
-        let execution: WorkflowExecution = mongodb::bson::from_document(execution)?;
-        
-        Ok(execution)
-    }
-    
-    pub async fn list_executions(&self, workflow_id: &str) -> Result<Vec<WorkflowExecution>, AppError> {
-        let executions_coll = self.mongo_client
-            .database("workflow_builder")
-            .collection("workflow_executions");
-        
-        let mut cursor = executions_coll
-            .find(mongodb::bson::doc! { "workflow_id": workflow_id }, None)
+
+    async fn execute_graph(
+        &self,
+        execution: &Arc<Mutex<WorkflowExecution>>,
+        definition: &WorkflowDefinition,
+    ) -> Result<Value, AppError> {
+        let ordered = graph::topological_order(&definition.nodes, &definition.edges)?;
+        let initial_input = {
+            let guard = execution.lock().await;
+            guard
+                .input_data
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}))
+        };
+
+        let mut outputs: HashMap<String, Value> = HashMap::new();
+        let mut active_edges: HashSet<String> = HashSet::new();
+
+        for node in ordered {
+            let incoming: Vec<&Edge> = definition
+                .edges
+                .iter()
+                .filter(|edge| edge.target == node.id)
+                .collect();
+
+            if !incoming.is_empty()
+                && !incoming
+                    .iter()
+                    .any(|edge| active_edges.contains(&edge.id))
+            {
+                self.record_node_state(execution, &node.id, |state| {
+                    state.status = ExecutionStatus::Cancelled;
+                    state.completed_at = Some(Utc::now());
+                })
+                .await?;
+                continue;
+            }
+
+            let inputs: Vec<Value> = incoming
+                .iter()
+                .filter(|edge| active_edges.contains(&edge.id))
+                .filter_map(|edge| outputs.get(&edge.source).cloned())
+                .collect();
+            let input = graph::merge_inputs(
+                inputs,
+                if incoming.is_empty() {
+                    Some(initial_input.clone())
+                } else {
+                    None
+                },
+            );
+
+            self.record_node_state(execution, &node.id, |state| {
+                state.status = ExecutionStatus::Running;
+                state.started_at = Some(Utc::now());
+                state.input_data = input.clone();
+            })
             .await?;
 
-        // mongodb::Cursor is a stream, not an iterator: drive it with
-        // try_next (futures::TryStreamExt) instead of Iterator::map.
-        use futures::TryStreamExt;
-        let mut executions = Vec::new();
-        while let Some(doc) = cursor.try_next().await? {
-            executions.push(mongodb::bson::from_document(doc)?);
+            let executor = self.element_registry.get_executor(&node.node_type)?;
+            match executor.execute(node, input).await {
+                Ok(output) => {
+                    outputs.insert(node.id.clone(), output.clone());
+                    for edge in graph::select_outgoing_edges(&definition.edges, &node.id, &output)
+                    {
+                        active_edges.insert(edge.id.clone());
+                    }
+                    self.record_node_state(execution, &node.id, |state| {
+                        state.status = ExecutionStatus::Completed;
+                        state.completed_at = Some(Utc::now());
+                        state.output_data = Some(output.clone());
+                    })
+                    .await?;
+                }
+                Err(err) => {
+                    let message = format!("Node '{}' failed: {err}", node.id);
+                    self.record_node_state(execution, &node.id, |state| {
+                        state.status = ExecutionStatus::Failed;
+                        state.completed_at = Some(Utc::now());
+                        state.error = Some(err.to_string());
+                    })
+                    .await?;
+                    {
+                        let mut guard = execution.lock().await;
+                        guard.error = Some(message);
+                        guard.status = ExecutionStatus::Failed;
+                    }
+                    self.persist_current(execution).await?;
+                    return Err(err);
+                }
+            }
         }
 
+        Ok(build_final_output(&definition.nodes, &definition.edges, &outputs))
+    }
+
+    async fn record_node_state<F>(
+        &self,
+        execution: &Arc<Mutex<WorkflowExecution>>,
+        node_id: &str,
+        update: F,
+    ) -> Result<(), AppError>
+    where
+        F: FnOnce(&mut NodeExecutionState),
+    {
+        {
+            let mut guard = execution.lock().await;
+            let state = guard
+                .node_states
+                .entry(node_id.to_string())
+                .or_insert_with(|| NodeExecutionState {
+                    status: ExecutionStatus::Pending,
+                    started_at: None,
+                    completed_at: None,
+                    input_data: None,
+                    output_data: None,
+                    error: None,
+                });
+            update(state);
+        }
+        self.persist_current(execution).await
+    }
+
+    async fn persist_current(
+        &self,
+        execution: &Arc<Mutex<WorkflowExecution>>,
+    ) -> Result<(), AppError> {
+        let snapshot = {
+            let guard = execution.lock().await;
+            guard.clone()
+        };
+        self.persist_execution(&snapshot).await
+    }
+
+    async fn persist_execution(&self, execution: &WorkflowExecution) -> Result<(), AppError> {
+        let options = ReplaceOptions::builder().upsert(true).build();
+        self.executions_collection()
+            .replace_one(
+                bson::doc! { "id": &execution.id },
+                bson::to_document(execution)?,
+                options,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_execution(&self, execution_id: &str) -> Result<WorkflowExecution, AppError> {
+        let active = self
+            .active_executions
+            .lock()
+            .await
+            .get(execution_id)
+            .cloned();
+        if let Some(execution) = active {
+            return Ok(execution.lock().await.clone());
+        }
+
+        let document = self
+            .executions_collection()
+            .find_one(bson::doc! { "id": execution_id }, None)
+            .await?
+            .ok_or_else(|| {
+                AppError::NotFound(format!("Execution not found: {execution_id}"))
+            })?;
+
+        Ok(bson::from_document(document)?)
+    }
+
+    pub async fn list_executions(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Vec<WorkflowExecution>, AppError> {
+        use futures::TryStreamExt;
+
+        let mut cursor = self
+            .executions_collection()
+            .find(bson::doc! { "workflowId": workflow_id }, None)
+            .await?;
+
+        let mut executions: Vec<WorkflowExecution> = Vec::new();
+        while let Some(document) = cursor.try_next().await? {
+            executions.push(bson::from_document(document)?);
+        }
+        executions.sort_by_key(|e| std::cmp::Reverse(e.started_at));
         Ok(executions)
+    }
+}
+
+fn build_final_output(
+    nodes: &[Node],
+    edges: &[Edge],
+    outputs: &HashMap<String, Value>,
+) -> Value {
+    let sink_outputs: Vec<(&str, &Value)> = nodes
+        .iter()
+        .filter(|node| !edges.iter().any(|edge| edge.source == node.id))
+        .filter_map(|node| {
+            outputs
+                .get(&node.id)
+                .map(|output| (node.id.as_str(), output))
+        })
+        .collect();
+
+    match sink_outputs.as_slice() {
+        [] => Value::Null,
+        [(_, output)] => (*output).clone(),
+        many => {
+            let mut map = serde_json::Map::new();
+            for (id, output) in many {
+                map.insert((*id).to_string(), (*output).clone());
+            }
+            Value::Object(map)
+        }
     }
 }
 
